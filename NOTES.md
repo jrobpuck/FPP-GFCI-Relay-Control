@@ -7,6 +7,62 @@ reading `FalconChristmas/fpp` @ `master` directly (`src/Plugins.cpp`,
 and the current `fpp-plugin-Template` repo, on 2026-08-05. Original
 open questions are answered inline.
 
+## Re-verified against FPP master after an FPP update (2026-10-15)
+
+Re-read `Plugins.cpp`, `eventScript`, `Playlist.cpp`, `PlaylistEntry*.cpp`,
+`httpAPI.cpp`, `ScheduleEntry.h`, `openapi.json`: every surface this plugin
+uses is unchanged (`callbacks` discovery + `--type playlist --data`,
+`currentEntry.note`/`mediaName`, `current_playlist.playlist`, `/api/schedule`
+shape + day codes 0-15, `/api/playlists`, `/api/fppd/status`). Behavior
+changes worth knowing:
+- `callbacks --list` now has a 10 s limit before fppd skips the plugin
+  (ours answers instantly).
+- `"start"` is now immediately followed by `"playing"` for item 0, so the
+  website gets two identical POSTs per show start. Harmless; each callback is
+  its own process so there is no cross-event throttle.
+- FPP fixed a stray `"playing"` fired right after `"stop"` at show end. Older
+  builds sent it with an empty playlist name; with no watched playlists `""`
+  matches everything, so the site was left showing "playing". callbacks.py now
+  ignores start/playing events with an empty name.
+
+Also fixed in the unreleased upcoming-show reporter: a failed `/api/schedule`
+fetch returned `None`, which the daemon reported as "nothing upcoming" and
+cleared the site, then re-posted next poll (flip-flop). The fetch error now
+propagates and the daemon skips that poll. Every website POST is logged
+(`website POST {...}`, API key excluded) so what the site was sent is visible
+in `plugin-gfci-relay-control.log`.
+
+## Website reporting for upcoming (not-yet-started) shows (2026-08-16)
+
+Wanted: the website to know about a show before it starts, not just once
+it's playing. Nothing fires an event for that - fppd's plugin callback
+only fires once playback actually begins - so this has to be
+`relay_daemon.py`'s poll loop, the only thing that looks ahead at
+`/api/schedule` at all. This reintroduces relay_daemon.py as a second
+website-reporting source alongside `callbacks.py`, which the two previous
+entries below deliberately avoided - resolved by making the two report
+completely disjoint fields (`nextPlaylist`/`nextScheduledStart`/
+`nextScheduledEnd` vs. `song`/`status`/`scheduledStart`/`scheduledEnd`),
+each with its own throttle state (`_last_next_reported` vs.
+`_last_reported`) and its own POST, so neither can clobber the other.
+
+`gfci_common.find_next_scheduled_show(cfg, logger)` scans every
+`/api/schedule` entry via a new `_next_occurrence(entry, after,
+horizon_days=8)` (separate from `_matching_window()` - that one answers
+"is this active right now", this one answers "when does this next start",
+which needs to scan forward day-by-day rather than just check
+yesterday/today) and returns the entry with the soonest future start -
+explicitly excluding whatever's currently active, so it only ever names
+something genuinely upcoming. `horizon_days=8` is the minimum that
+guarantees a hit for every day-code including `OddDay`/`EvenDay` (day
+codes 14/15), which need 2 days' worst case, comfortably inside 8.
+
+`relay_daemon.py`'s `report_upcoming_show()` calls this every poll cycle
+(the "fixed interval" the user asked for - report_next_show()'s own
+throttle keeps it to one real POST per actual change, not one per poll)
+and reports `(None, None, None)` when nothing's upcoming, clearing any
+previously-reported show once it starts or is removed from the schedule.
+
 ## Website reporting also sends the scheduled start/end (2026-08-16)
 
 Wanted: report the scheduled playlist's start/end time to the website

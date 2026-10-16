@@ -13,10 +13,16 @@ protected within one poll interval.
 
 Whenever a show requires the relays armed, this also confirms the board
 actually reports itself online with relays on (not just that the last
-arm command got a 2xx) and sends one alert if it doesn't - this is the
-plugin's only outbound notification. GFCI-trip notifications are the
-relay board's own job (its firmware has its own SMTP notifier); this
-plugin never stops a show or sends a trip alert.
+arm command got a 2xx) and sends one alert if it doesn't. GFCI-trip
+notifications are the relay board's own job (its firmware has its own
+SMTP notifier); this plugin never stops a show or sends a trip alert.
+
+Also reports the soonest upcoming Scheduler entry to the website on every
+poll (report_upcoming_show()) - the only way the website can know about a
+show before it starts, since nothing fires an event until playback
+actually begins. "Currently playing" website reporting (with the per-song
+note) is callbacks.py's job instead - see that module's docstring and
+NOTES.md for why the two don't share fields.
 
 Deliberately stdlib-only: this process must keep working across FPP
 version upgrades that change the plugin-framework internals, so it does
@@ -96,6 +102,26 @@ def compute_desired_armed(cfg, logger):
     return schedule_active or currently_playing
 
 
+def report_upcoming_show(cfg, logger):
+    """Reports the soonest upcoming Scheduler entry to the website on every
+    poll (throttled internally in report_next_show() to only actually POST
+    when it changes) - the only way the website can know about a show
+    before it starts, since nothing fires an event until playback actually
+    begins. Separate from report_website_status() (called from
+    callbacks.py) - different fields, so the two don't race each other.
+    """
+    try:
+        upcoming = gc.find_next_scheduled_show(cfg)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("Could not compute next scheduled show: %s", e)
+        return
+    if upcoming:
+        name, start_dt, end_dt = upcoming
+        gc.report_next_show(cfg, logger, name, start_dt, end_dt)
+    else:
+        gc.report_next_show(cfg, logger, None, None, None)
+
+
 def check_watched_playlists_exist(cfg, logger):
     watched = cfg.get("watched_playlists") or []
     if not watched:
@@ -158,6 +184,8 @@ def main():
                 board_alert_sent = False
         else:
             board_alert_sent = False
+
+        report_upcoming_show(cfg, logger)
 
         now_ts = time.time()
         if now_ts - last_playlist_check > 300:

@@ -72,7 +72,11 @@ def handle_playlist(logger, data_arg):
 
     # Website reporting - see module docstring for why this, not
     # relay_daemon.py, is the source of truth for this.
-    if action in ("start", "playing") and matches:
+    # `name` is "" when FPP is idle (Playlist::GetInfo()). Older FPP builds
+    # sent a stray "playing" right after "stop" at the end of a show - with
+    # no watched playlists, "" matches everything, so without this the
+    # website was left showing "playing" after the show had ended.
+    if action in ("start", "playing") and matches and name:
         entry = data.get("currentEntry") or {}
         note = entry.get("note", "")
         label = note or entry.get("mediaName") or entry.get("mediaFilename") or ""

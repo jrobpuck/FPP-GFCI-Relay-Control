@@ -314,6 +314,64 @@ def find_scheduled_window(cfg, playlist_name, logger=None):
     return None
 
 
+def _next_occurrence(entry, after, horizon_days=8):
+    """Earliest (start_dt, end_dt) for this /api/schedule entry that starts
+    strictly after `after`, scanning up to horizon_days ahead (8 covers
+    every day code including OddDay/EvenDay, which need 2 days to
+    guarantee a hit). None if disabled, unparseable, or nothing falls in
+    that window (e.g. its date range has already ended).
+    """
+    try:
+        if not entry.get("enabled"):
+            return None
+        start_date = _parse_date(entry["startDate"])
+        end_date = _parse_date(entry["endDate"])
+        start_t = _parse_time(entry["startTime"])
+        end_t = _parse_time(entry["endTime"])
+        day_code = int(entry["day"])
+    except (KeyError, ValueError):
+        return None
+
+    for offset in range(horizon_days + 1):
+        day = after.date() + datetime.timedelta(days=offset)
+        if not (start_date <= day <= end_date):
+            continue
+        if not _day_code_matches(day_code, day.weekday(), day.timetuple().tm_yday):
+            continue
+        start_dt = datetime.datetime.combine(day, start_t)
+        end_dt = datetime.datetime.combine(day, end_t)
+        if end_dt <= start_dt:
+            end_dt += datetime.timedelta(days=1)  # overnight show
+        if start_dt > after:
+            return (start_dt, end_dt)
+    return None
+
+
+def find_next_scheduled_show(cfg):
+    """(playlist_name, start_dt, end_dt) for the soonest upcoming
+    /api/schedule entry across every entry, or None if nothing is coming up
+    in the next 8 days. Deliberately not restricted to a single playlist,
+    unlike find_scheduled_window() - this is "what's coming up next"
+    regardless of what (if anything) is playing right now.
+
+    Lets an /api/schedule fetch failure raise instead of returning None:
+    "nothing upcoming" clears the website's upcoming show, and a blip in
+    the fetch must not look like that (it flip-flopped the site between
+    blank and the real show on every flaky poll).
+    """
+    schedule = fpp_get_json(cfg, "/api/schedule")
+    now = datetime.datetime.now()
+    best = None
+    for entry in schedule:
+        occurrence = _next_occurrence(entry, now)
+        if occurrence and (best is None or occurrence[0] < best[1][0]):
+            best = (entry.get("playlist", ""), occurrence)
+    if best is None:
+        return None
+    name, (start_dt, end_dt) = best
+    return (name, start_dt, end_dt)
+
+
 def write_state(state):
     tmp = STATE_PATH + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
@@ -321,16 +379,45 @@ def write_state(state):
     os.replace(tmp, STATE_PATH)
 
 
+def _post_website(cfg, logger, extra_fields):
+    website_cfg = cfg.get("website", {})
+    if not website_cfg.get("enabled"):
+        return False
+    url = website_cfg.get("url", "")
+    api_key = website_cfg.get("api_key", "")
+    if not url or not api_key:
+        return False
+
+    fields = {"apiKey": api_key}
+    fields.update(extra_fields)
+    body = urllib.parse.urlencode(fields).encode("utf-8")
+    request = urllib.request.Request(
+        url,
+        data=body,
+        method="POST",
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+    )
+    timeout = cfg.get("http_timeout_seconds", 3)
+
+    try:
+        urllib.request.urlopen(request, timeout=timeout)
+        logger.info("website POST %s", extra_fields)
+        return True
+    except (urllib.error.URLError, OSError) as e:
+        logger.warning("Could not report status to website: %s", e)
+        return False
+
+
 _last_reported = {"song": None, "status": None, "start": None, "end": None}
 
 
 def report_website_status(cfg, logger, song, status, scheduled_start=None, scheduled_end=None):
     """scheduled_start/scheduled_end are datetimes (from find_scheduled_window())
-    or None when the current playlist has no active Scheduler entry."""
-    website_cfg = cfg.get("website", {})
-    if not website_cfg.get("enabled"):
-        return
-
+    or None when the current playlist has no active Scheduler entry.
+    Called from callbacks.py on every song change/stop - see NOTES.md for
+    why this and report_next_show() below are two independent POSTs
+    (different, non-overlapping fields) rather than one combined report.
+    """
     start_iso = scheduled_start.isoformat(timespec="seconds") if scheduled_start else ""
     end_iso = scheduled_end.isoformat(timespec="seconds") if scheduled_end else ""
 
@@ -343,32 +430,47 @@ def report_website_status(cfg, logger, song, status, scheduled_start=None, sched
     ):
         return
 
-    url = website_cfg.get("url", "")
-    api_key = website_cfg.get("api_key", "")
-    if not url or not api_key:
-        return
-
-    body = urllib.parse.urlencode({
-        "apiKey": api_key,
+    ok = _post_website(cfg, logger, {
         "song": song or "",
         "status": status,  # "playing" | "idle" | "stopped"
         "scheduledStart": start_iso,
         "scheduledEnd": end_iso,
-    }).encode("utf-8")
-
-    request = urllib.request.Request(
-        url,
-        data=body,
-        method="POST",
-        headers={"Content-Type": "application/x-www-form-urlencoded"},
-    )
-    timeout = cfg.get("http_timeout_seconds", 3)
-
-    try:
-        urllib.request.urlopen(request, timeout=timeout)
+    })
+    if ok:
         _last_reported["song"] = song
         _last_reported["status"] = status
         _last_reported["start"] = start_iso
         _last_reported["end"] = end_iso
-    except (urllib.error.URLError, OSError) as e:
-        logger.warning("Could not report status to website: %s", e)
+
+
+_last_next_reported = {"playlist": None, "start": None, "end": None}
+
+
+def report_next_show(cfg, logger, playlist_name, start_dt, end_dt):
+    """Reports the soonest upcoming Scheduler entry (see
+    find_next_scheduled_show()), independent of report_website_status()'s
+    fields - called from relay_daemon.py's poll loop, unlike that one,
+    since only polling /api/schedule ahead of time can know about something
+    that hasn't started yet. playlist_name/start_dt/end_dt all None clears
+    a previously-reported upcoming show (e.g. it just started, or was
+    removed from the schedule).
+    """
+    start_iso = start_dt.isoformat(timespec="seconds") if start_dt else ""
+    end_iso = end_dt.isoformat(timespec="seconds") if end_dt else ""
+
+    if (
+        _last_next_reported["playlist"] == playlist_name
+        and _last_next_reported["start"] == start_iso
+        and _last_next_reported["end"] == end_iso
+    ):
+        return
+
+    ok = _post_website(cfg, logger, {
+        "nextPlaylist": playlist_name or "",
+        "nextScheduledStart": start_iso,
+        "nextScheduledEnd": end_iso,
+    })
+    if ok:
+        _last_next_reported["playlist"] = playlist_name
+        _last_next_reported["start"] = start_iso
+        _last_next_reported["end"] = end_iso
