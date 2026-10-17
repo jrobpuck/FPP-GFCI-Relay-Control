@@ -34,7 +34,7 @@ def send_ntfy(cfg, message, logger):
     if not settings.get("topic_url"):
         logger.warning("alert not sent: no ntfy topic URL configured")
         return False, "no ntfy topic URL configured"
-    timeout = cfg.get("http_timeout_seconds", 3)
+    timeout = gc._timeout(cfg)
     req = urllib.request.Request(
         settings["topic_url"],
         data=message.encode("utf-8"),

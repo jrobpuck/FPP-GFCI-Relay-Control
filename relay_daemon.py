@@ -17,12 +17,17 @@ arm command got a 2xx) and sends one alert if it doesn't. GFCI-trip
 notifications are the relay board's own job (its firmware has its own
 SMTP notifier); this plugin never stops a show or sends a trip alert.
 
+Also pushes the mainboard's accumulated energy usage and cost to the website
+(gc.report_energy(); fetched at most once a minute and cached).
+
 Also reports the soonest upcoming Scheduler entry to the website on every
 poll (report_upcoming_show()) - the only way the website can know about a
 show before it starts, since nothing fires an event until playback
 actually begins. "Currently playing" website reporting (with the per-song
-note) is callbacks.py's job instead - see that module's docstring and
-NOTES.md for why the two don't share fields.
+note) and the fast arm-on-start come from callbacks.py's event queue
+(handle_queued_events, checked every second) - the callback itself does no
+network I/O because fppd blocks on it. The two website reports use different
+fields so they never overwrite each other.
 
 Deliberately stdlib-only: this process must keep working across FPP
 version upgrades that change the plugin-framework internals, so it does
@@ -122,6 +127,56 @@ def report_upcoming_show(cfg, logger):
         gc.report_next_show(cfg, logger, None, None, None)
 
 
+_pending_site = None  # newest (song, playlist) / ("", None)=stopped not yet on the website
+
+
+def flush_site(cfg, logger):
+    """POST the newest queued playlist state; stays pending (and is retried on
+    the next poll) until the POST succeeds. Only the newest state is kept:
+    the site shows the latest song, so a backlog collapses to its last entry
+    - which is also what keeps a "stopped" from landing before an earlier
+    "playing".
+    """
+    global _pending_site
+    if not _pending_site:
+        return
+    if not cfg.get("website", {}).get("enabled"):
+        _pending_site = None
+        return
+    song, name = _pending_site
+    if name is None:
+        ok = gc.report_website_status(cfg, logger, "", "stopped")
+    else:
+        window = gc.find_scheduled_window(cfg, name, logger)
+        start, end = window if window else (None, None)
+        ok = gc.report_website_status(cfg, logger, song, "playing", start, end)
+    if ok:
+        _pending_site = None
+
+
+def handle_queued_events(cfg, logger):
+    """Everything callbacks.py used to do inline (and block fppd on): arm the
+    relays on a playlist start, and note the newest song/stop for the
+    website. Runs in order from the queue file callbacks.py appends to.
+    """
+    global _pending_site
+    events = gc.drain_events()
+    for ev in events:
+        name = ev.get("name", "")
+        action = ev.get("action")
+        matches = gc.playlist_matches(cfg, name)
+        if action == "start" and matches:
+            gc.arm_board(cfg, logger)  # fast path; arm_lead/lag + stop stay with the poll loop
+        # `name` is "" when FPP is idle - older builds sent a stray "playing"
+        # right after "stop", which with no watched playlists matches ""
+        if action in ("start", "playing") and matches and name:
+            _pending_site = (ev.get("note") or ev.get("media") or "", name)
+        elif action == "stop":
+            _pending_site = ("", None)
+    if events:
+        flush_site(cfg, logger)
+
+
 def clear_stale_website_playing(cfg, logger):
     """If FPP is idle but the site was last told "playing" (stop event lost
     to an fppd restart or a failed POST - callbacks.py never retries),
@@ -200,7 +255,9 @@ def main():
             board_alert_sent = False
 
         report_upcoming_show(cfg, logger)
+        flush_site(cfg, logger)  # retry a website POST that failed earlier
         clear_stale_website_playing(cfg, logger)
+        gc.report_energy(cfg, logger)
 
         now_ts = time.time()
         if now_ts - last_playlist_check > 300:
@@ -225,6 +282,7 @@ def main():
         for _ in range(int(max(interval, 1))):
             if not _running:
                 break
+            handle_queued_events(cfg, logger)
             time.sleep(1)
 
     logger.info("GFCI relay daemon stopping")

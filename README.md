@@ -27,11 +27,11 @@ based on.
   (`GET /api/circuits`) the board actually reports itself armed, sending
   the plugin's one alert if it doesn't. Stdlib-only - no pip installs,
   nothing that can break across an FPP OS/Python upgrade.
-- **`callbacks.py`** - a fast-reacting backup, invoked directly by fppd via
-  its script-plugin callback mechanism (see NOTES.md) on every playlist
-  start. Only arms (never disarms - see the module docstring for why);
-  non-essential either way, since `relay_daemon.py` arms/disarms within one
-  poll interval on its own.
+- **`callbacks.py`** - fppd's script-plugin hook (see NOTES.md). fppd blocks on
+  it, so it does no network I/O: it appends each playlist start/song/stop to a
+  local queue file and exits. `relay_daemon.py` drains that queue every second
+  to arm the relays on a start (fast path) and report the song/stop - with the
+  per-song note - to the website, retrying until it succeeds.
 - **`receive_trip.php`** - webhook the relay board POSTs to
   (`/plugin/gfci-relay-control/receive_trip.php`) when it detects a GFCI
   trip. Records the trip for the Status page only - it does not send a

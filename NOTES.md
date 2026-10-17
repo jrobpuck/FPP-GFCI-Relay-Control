@@ -7,6 +7,51 @@ reading `FalconChristmas/fpp` @ `master` directly (`src/Plugins.cpp`,
 and the current `fpp-plugin-Template` repo, on 2026-08-05. Original
 open questions are answered inline.
 
+## callbacks.py must not block fppd: event queue (2026-10-18)
+
+fppd runs a script plugin's callback synchronously and starts a song's
+sequence output only after it returns (`PlaylistCallback::run`, `waitpid`).
+`callbacks.py` did a website POST (~1.2 s), a localhost `/api/schedule`
+lookup, and on playlist start an arm POST to the relay board (3 s timeout
+when the board is unreachable) - every song change therefore logged
+"Sequence playback cannot keep up with the media; skipping frames", ~40 ms
+after the callback returned (FPP 10.2, Pi 5; vcgencmd throttled 0x0, light
+output, so not load).
+
+Now `callbacks.py` only appends one JSON line (`action`, playlist `name`,
+per-song `note`, `media`, `ts`) to `plugindata/.../events.queue` via
+`gc.queue_event()` and exits - no network, no config read, no decisions, and
+nothing on stdout. `relay_daemon.py` drains the queue every second in the
+poll loop's sleep (`handle_queued_events`): arms on a matching "start", and
+keeps only the NEWEST song/stop as the pending website state
+(`flush_site`), retried each poll until the POST succeeds. One consumer +
+newest-wins is what keeps a "stopped" from overtaking an earlier "playing".
+Events older than 5 min (daemon was down) are dropped; arm/disarm still come
+from the poll loop regardless. Every HTTP call is also capped at 2 s
+(`gc._timeout`), whatever `http_timeout_seconds` says. A rejected design:
+a detached `Popen(start_new_session=True)` worker per event - works, but
+parallel workers race, so ordering would need extra machinery.
+
+Verify on the Pi: the `[callbacks] queued ... (N ms)` lines in the plugin log
+and no "skipping ahead" lines in fppd's log across several song changes.
+
+## Energy cost to the website (2026-10-18)
+
+The mainboard already serves `GET /api/energy/history` (`rateCents`,
+`current.totalWh`, up to 24 `history[].totalWh`; no cost field, no auth). The
+daemon (`gc.report_energy()`, once per poll) fetches it at most every 60 s,
+keeps the last good response in `plugindata/.../energy_cache.json`, and POSTs
+to the website only when a value changes (own fields, own throttle - same
+pattern as `report_next_show`):
+`energyRateCents`, `energyMonth` (YYYY-MM), `energyMonthWh`, `energyMonthCost`,
+`energyTotalWh`, `energyTotalCost`. Cost = `Wh / 1000 * rateCents / 100`; total
+= current month + every stored month, all priced at today's rate (the board
+stores no per-month rate). The cache is also what gets reported while the board
+is off, and a failed attempt counts toward the 60 s TTL so a dead board costs
+one HTTP timeout a minute rather than one per poll. Skipped: the optional
+`/api/events` SSE stream (needs a long-lived connection for something the
+cached poll already gives within a minute).
+
 ## Website stuck on "playing" after a show ended (2026-10-17)
 
 From the Pi's log: last POST was `playing` (scheduledEnd 18:30) at 18:28:10;

@@ -30,6 +30,10 @@ CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
 STATE_PATH = os.path.join(DATA_DIR, "state.json")
 TRIPS_PATH = os.path.join(DATA_DIR, "trips.json")
 LAST_REPORT_PATH = os.path.join(DATA_DIR, "website_last.json")
+ENERGY_CACHE_PATH = os.path.join(DATA_DIR, "energy_cache.json")
+ENERGY_TTL_SECONDS = 60
+EVENTS_PATH = os.path.join(DATA_DIR, "events.queue")
+EVENT_MAX_AGE_SECONDS = 300
 
 try:
     os.makedirs(DATA_DIR, exist_ok=True)
@@ -48,12 +52,20 @@ DEFAULT_CONFIG = {
     "poll_interval_seconds": 30,
     "arm_lead_seconds": 0,
     "disarm_lag_seconds": 0,
-    "http_timeout_seconds": 3,
+    "http_timeout_seconds": 2,
     "notify": {
         "ntfy": {"enabled": False, "topic_url": ""},
     },
     "website": {"enabled": False, "url": "", "api_key": ""},
 }
+
+
+def _timeout(cfg):
+    """Every HTTP call this plugin makes is capped at 2 s, whatever
+    http_timeout_seconds says: an unreachable board/site must never stall
+    the daemon's poll loop for long (and nothing may block fppd - see
+    queue_event())."""
+    return min(cfg.get("http_timeout_seconds", 2), 2)
 
 
 def _deep_merge_defaults(cfg, defaults):
@@ -121,7 +133,7 @@ def _board_action(cfg, logger, path, verb):
     if not url:
         logger.warning("board_host not configured, cannot %s relays", verb)
         return False
-    timeout = cfg.get("http_timeout_seconds", 3)
+    timeout = _timeout(cfg)
     try:
         ok = _post(url, timeout)
         logger.info("%s relays via %s -> %s", verb, url, "ok" if ok else "non-2xx")
@@ -149,7 +161,7 @@ def board_confirmed_armed(cfg, logger):
     url = _board_url(cfg, "/api/circuits")
     if not url:
         return False
-    timeout = cfg.get("http_timeout_seconds", 3)
+    timeout = _timeout(cfg)
     try:
         with urllib.request.urlopen(url, timeout=timeout) as resp:
             circuits = json.loads(resp.read().decode("utf-8"))
@@ -163,7 +175,7 @@ def board_confirmed_armed(cfg, logger):
 
 def fpp_get_json(cfg, path):
     host = cfg.get("fpp_host", "127.0.0.1")
-    timeout = cfg.get("http_timeout_seconds", 3)
+    timeout = _timeout(cfg)
     url = "http://%s%s" % (host, path)
     with urllib.request.urlopen(url, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
@@ -399,7 +411,7 @@ def _post_website(cfg, logger, extra_fields):
         method="POST",
         headers={"Content-Type": "application/x-www-form-urlencoded"},
     )
-    timeout = cfg.get("http_timeout_seconds", 3)
+    timeout = _timeout(cfg)
 
     try:
         urllib.request.urlopen(request, timeout=timeout)
@@ -431,7 +443,7 @@ def _save_last_report(report):
 def report_website_status(cfg, logger, song, status, scheduled_start=None, scheduled_end=None):
     """scheduled_start/scheduled_end are datetimes (from find_scheduled_window())
     or None when the current playlist has no active Scheduler entry.
-    Called from callbacks.py on every song change/stop - see NOTES.md for
+    Called from relay_daemon.py (fed by callbacks.py's event queue) - see NOTES.md for
     why this and report_next_show() below are two independent POSTs
     (different, non-overlapping fields) rather than one combined report.
 
@@ -440,6 +452,7 @@ def report_website_status(cfg, logger, song, status, scheduled_start=None, sched
     never dedupes anything - FPP sends start+playing for the same song) and
     relay_daemon.py needs to know whether the site is stuck on "playing".
     Only updated after a successful POST, so a failed one gets retried.
+    Returns True when the site is now up to date, False if the POST failed.
     """
     new = {
         "song": song or "",
@@ -449,7 +462,7 @@ def report_website_status(cfg, logger, song, status, scheduled_start=None, sched
     }
     last = _load_last_report()
     if all(last.get(k) == v for k, v in new.items()):
-        return
+        return True
 
     ok = _post_website(cfg, logger, {
         "song": new["song"],
@@ -459,6 +472,7 @@ def report_website_status(cfg, logger, song, status, scheduled_start=None, sched
     })
     if ok:
         _save_last_report(dict(new, ts=time.time()))
+    return ok
 
 
 def clear_stale_playing(cfg, logger, idle_observed_at):
@@ -504,3 +518,127 @@ def report_next_show(cfg, logger, playlist_name, start_dt, end_dt):
         _last_next_reported["playlist"] = playlist_name
         _last_next_reported["start"] = start_iso
         _last_next_reported["end"] = end_iso
+
+
+def _get_json(url, timeout):
+    with urllib.request.urlopen(url, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def energy_history(cfg, logger):
+    """The mainboard's GET /api/energy/history, fetched at most once per
+    ENERGY_TTL_SECONDS. The last good response is kept in a file, so it
+    survives restarts and is still what we report while the board is off
+    (the board's own accumulated Wh are what's authoritative, not anything
+    we'd integrate ourselves). A failed attempt also counts toward the TTL -
+    otherwise an unreachable board would cost a full HTTP timeout every poll.
+    None only if there has never been a successful fetch.
+    """
+    try:
+        with open(ENERGY_CACHE_PATH, "r", encoding="utf-8") as f:
+            cache = json.load(f)
+    except (OSError, ValueError):
+        cache = {}
+    if time.time() - cache.get("tried", 0) < ENERGY_TTL_SECONDS:
+        return cache.get("data")
+
+    cache["tried"] = time.time()
+    url = _board_url(cfg, "/api/energy/history")
+    if url:
+        try:
+            cache["data"] = _get_json(url, _timeout(cfg))
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            logger.warning("Could not fetch energy from %s: %s", url, e)
+    try:
+        tmp = ENERGY_CACHE_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(cache, f)
+        os.replace(tmp, ENERGY_CACHE_PATH)
+    except OSError:
+        pass  # only costs an extra fetch next poll
+    return cache.get("data")
+
+
+def _energy_fields(data):
+    """Cost per the mainboard spec: totalWh / 1000 * rateCents / 100. The
+    board stores no per-month rate, so every month is priced at today's."""
+    rate = float(data["rateCents"])
+    month_wh = float(data["current"]["totalWh"])
+    all_wh = month_wh + sum(float(m["totalWh"]) for m in data.get("history", []))
+    cost = lambda wh: round(wh / 1000 * rate / 100, 2)
+    return {
+        "energyRateCents": rate,
+        "energyMonth": "%04d-%02d" % (data["current"]["year"], data["current"]["month"]),
+        "energyMonthWh": round(month_wh, 2),
+        "energyMonthCost": cost(month_wh),
+        "energyTotalWh": round(all_wh, 2),
+        "energyTotalCost": cost(all_wh),
+    }
+
+
+_last_energy_reported = {}
+
+
+def report_energy(cfg, logger):
+    """Pushes the (cached) energy totals/cost to the website - own fields and
+    own throttle, like report_next_show(). Only POSTs when a value changed."""
+    data = energy_history(cfg, logger)
+    if not data:
+        return
+    try:
+        fields = _energy_fields(data)
+    except (KeyError, TypeError, ValueError) as e:
+        logger.warning("Unexpected /api/energy/history shape: %r", e)
+        return
+    if fields == _last_energy_reported:
+        return
+    if _post_website(cfg, logger, fields):
+        _last_energy_reported.clear()
+        _last_energy_reported.update(fields)
+
+
+def queue_event(event):
+    """What callbacks.py does instead of any network I/O: append one JSON line
+    and return. fppd blocks on the callback process until it exits, so even
+    a 1 s POST in there showed up as skipped sequence frames after every song
+    change. relay_daemon.py drains this (drain_events) and does the actual
+    arming/POSTing. O_APPEND keeps one small write per event atomic.
+    """
+    try:
+        if os.path.getsize(EVENTS_PATH) > 1_000_000:
+            return  # daemon long dead; its stale-event cutoff would discard these anyway
+    except OSError:
+        pass
+    line = json.dumps(dict(event, ts=time.time())) + "\n"
+    fd = os.open(EVENTS_PATH, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o666)
+    try:
+        os.write(fd, line.encode("utf-8"))
+    finally:
+        os.close(fd)
+
+
+def drain_events():
+    """Queued events oldest-first, minus any older than EVENT_MAX_AGE_SECONDS
+    (their effect is long obsolete, e.g. the daemon was down). Single
+    consumer, so order is exactly the order fppd fired them.
+    ponytail: a callback that opened the file just before the rename can land
+    its line in the claimed file after we read it - a microsecond window, and
+    the stale-playing check heals the only visible result.
+    """
+    work = EVENTS_PATH + ".work"
+    try:
+        os.replace(EVENTS_PATH, work)
+    except OSError:
+        return []  # nothing queued
+    events = []
+    cutoff = time.time() - EVENT_MAX_AGE_SECONDS
+    with open(work, "r", encoding="utf-8") as f:
+        for line in f:
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                continue
+            if ev.get("ts", 0) >= cutoff:
+                events.append(ev)
+    os.remove(work)
+    return events

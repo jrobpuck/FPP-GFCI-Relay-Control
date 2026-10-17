@@ -6,7 +6,7 @@
     "poll_interval_seconds": 30,
     "arm_lead_seconds": 0,
     "disarm_lag_seconds": 0,
-    "http_timeout_seconds": 3,
+    "http_timeout_seconds": 2,
     "notify": {
         "ntfy": { "enabled": false, "topic_url": "" }
     },
