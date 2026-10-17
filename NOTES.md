@@ -7,6 +7,27 @@ reading `FalconChristmas/fpp` @ `master` directly (`src/Plugins.cpp`,
 and the current `fpp-plugin-Template` repo, on 2026-08-05. Original
 open questions are answered inline.
 
+## Website stuck on "playing" after a show ended (2026-10-17)
+
+From the Pi's log: last POST was `playing` (scheduledEnd 18:30) at 18:28:10;
+fppd restarted at 18:31:04 and no `stopped` POST ever followed, then the Pi
+lost its network (`Errno 101`). `callbacks.py` is one process per event and
+never retries, so one lost stop event (fppd restart, failed POST) left the
+site on "now playing" indefinitely.
+
+Fix: "what the site was last told" is now persisted in
+`plugindata/.../website_last.json` (written only after a successful POST)
+instead of module state, and `relay_daemon.py` calls
+`gc.clear_stale_playing()` every poll: if FPP is idle but the last report says
+"playing", it posts `stopped`, retrying each poll until it succeeds. The 5 s
+guard in it avoids clobbering a show that started just after the idle reading.
+Bonus: the file-backed throttle finally dedupes FPP's start+playing pair
+across processes (the old in-memory one never could).
+
+Also: `notify.py` now logs when an alert is dropped because ntfy is disabled or
+has no topic URL (the same log showed "board is not confirmed on" but no
+`ntfy alert sent`, i.e. nothing was texted).
+
 ## Re-verified against FPP master after an FPP update (2026-10-15)
 
 Re-read `Plugins.cpp`, `eventScript`, `Playlist.cpp`, `PlaylistEntry*.cpp`,

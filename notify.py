@@ -29,8 +29,10 @@ def send_ntfy(cfg, message, logger):
     human-readable reason, so content.php's test button can show it."""
     settings = cfg.get("notify", {}).get("ntfy", {})
     if not settings.get("enabled"):
+        logger.warning("alert not sent: ntfy is not enabled in settings")
         return False, "ntfy is not enabled"
     if not settings.get("topic_url"):
+        logger.warning("alert not sent: no ntfy topic URL configured")
         return False, "no ntfy topic URL configured"
     timeout = cfg.get("http_timeout_seconds", 3)
     req = urllib.request.Request(

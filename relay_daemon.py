@@ -122,6 +122,20 @@ def report_upcoming_show(cfg, logger):
         gc.report_next_show(cfg, logger, None, None, None)
 
 
+def clear_stale_website_playing(cfg, logger):
+    """If FPP is idle but the site was last told "playing" (stop event lost
+    to an fppd restart or a failed POST - callbacks.py never retries),
+    correct it. Retried every poll until the POST succeeds.
+    """
+    observed = time.time()
+    try:
+        idle = not gc.current_playlist_name(gc.current_status(cfg))
+    except Exception:  # noqa: BLE001 - can't tell whether it's idle; leave the site alone
+        return
+    if idle:
+        gc.clear_stale_playing(cfg, logger, observed)
+
+
 def check_watched_playlists_exist(cfg, logger):
     watched = cfg.get("watched_playlists") or []
     if not watched:
@@ -186,6 +200,7 @@ def main():
             board_alert_sent = False
 
         report_upcoming_show(cfg, logger)
+        clear_stale_website_playing(cfg, logger)
 
         now_ts = time.time()
         if now_ts - last_playlist_check > 300:

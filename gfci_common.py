@@ -9,6 +9,7 @@ import datetime
 import json
 import logging
 import os
+import time
 import urllib.error
 import urllib.request
 import urllib.parse
@@ -28,6 +29,7 @@ DATA_DIR = os.path.join(MEDIA_DIR, "plugindata", REPO_NAME)
 CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
 STATE_PATH = os.path.join(DATA_DIR, "state.json")
 TRIPS_PATH = os.path.join(DATA_DIR, "trips.json")
+LAST_REPORT_PATH = os.path.join(DATA_DIR, "website_last.json")
 
 try:
     os.makedirs(DATA_DIR, exist_ok=True)
@@ -408,7 +410,22 @@ def _post_website(cfg, logger, extra_fields):
         return False
 
 
-_last_reported = {"song": None, "status": None, "start": None, "end": None}
+def _load_last_report():
+    try:
+        with open(LAST_REPORT_PATH, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_last_report(report):
+    try:
+        tmp = LAST_REPORT_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(report, f)
+        os.replace(tmp, LAST_REPORT_PATH)
+    except OSError:
+        pass  # only costs a redundant POST next time
 
 
 def report_website_status(cfg, logger, song, status, scheduled_start=None, scheduled_end=None):
@@ -417,30 +434,43 @@ def report_website_status(cfg, logger, song, status, scheduled_start=None, sched
     Called from callbacks.py on every song change/stop - see NOTES.md for
     why this and report_next_show() below are two independent POSTs
     (different, non-overlapping fields) rather than one combined report.
-    """
-    start_iso = scheduled_start.isoformat(timespec="seconds") if scheduled_start else ""
-    end_iso = scheduled_end.isoformat(timespec="seconds") if scheduled_end else ""
 
-    # Throttle: only POST when something actually changed
-    if (
-        _last_reported["song"] == song
-        and _last_reported["status"] == status
-        and _last_reported["start"] == start_iso
-        and _last_reported["end"] == end_iso
-    ):
+    "What the site was last told" lives in a file, not module state:
+    callbacks.py is a fresh process per event (so a memory-only throttle
+    never dedupes anything - FPP sends start+playing for the same song) and
+    relay_daemon.py needs to know whether the site is stuck on "playing".
+    Only updated after a successful POST, so a failed one gets retried.
+    """
+    new = {
+        "song": song or "",
+        "status": status,  # "playing" | "idle" | "stopped"
+        "start": scheduled_start.isoformat(timespec="seconds") if scheduled_start else "",
+        "end": scheduled_end.isoformat(timespec="seconds") if scheduled_end else "",
+    }
+    last = _load_last_report()
+    if all(last.get(k) == v for k, v in new.items()):
         return
 
     ok = _post_website(cfg, logger, {
-        "song": song or "",
-        "status": status,  # "playing" | "idle" | "stopped"
-        "scheduledStart": start_iso,
-        "scheduledEnd": end_iso,
+        "song": new["song"],
+        "status": status,
+        "scheduledStart": new["start"],
+        "scheduledEnd": new["end"],
     })
     if ok:
-        _last_reported["song"] = song
-        _last_reported["status"] = status
-        _last_reported["start"] = start_iso
-        _last_reported["end"] = end_iso
+        _save_last_report(dict(new, ts=time.time()))
+
+
+def clear_stale_playing(cfg, logger, idle_observed_at):
+    """Tell the site "stopped" if its last report says "playing" but FPP was
+    seen idle at `idle_observed_at` (time.time()). Catches a stop event that
+    never made it: fppd restarted/crashed mid-show, or the POST failed.
+    A "playing" report from within 5s of the observation is left alone - it
+    may have landed just after the idle reading, from a show that just began.
+    """
+    last = _load_last_report()
+    if last.get("status") == "playing" and last.get("ts", 0) < idle_observed_at - 5:
+        report_website_status(cfg, logger, "", "stopped")
 
 
 _last_next_reported = {"playlist": None, "start": None, "end": None}
