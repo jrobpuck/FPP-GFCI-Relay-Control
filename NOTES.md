@@ -7,6 +7,41 @@ reading `FalconChristmas/fpp` @ `master` directly (`src/Plugins.cpp`,
 and the current `fpp-plugin-Template` repo, on 2026-08-05. Original
 open questions are answered inline.
 
+## Scheduled shows were invisible to the poll loop (2026-12-04)
+
+Symptom: the poll log never showed a playlist as scheduled, and the outlets only
+came on once the playlist actually started (via `currently_playing`), i.e.
+arm_lead_seconds did nothing. Confirmed against the user's real `/api/schedule`
+(replayed through the old parser): 
+
+- `day` can be a custom day-of-week BITMASK, not just FPP's 0-15 codes: the four
+  regular December entries have `day` 75776 / 70656 / 82432 / 65792 =
+  `INX_DAY_MASK` (0x10000) + Mon+Wed / Tue+Thu / Sun+Fri / Sat
+  (`ScheduleEntry.h`: SUN 0x4000, MON 0x2000, TUE 0x1000, WED 0x0800, THU 0x0400,
+  FRI 0x0200, SAT 0x0100). `_day_code_matches` returned False for any code
+  >15, so every regular night was never "scheduled".
+- `endTime` can be `"24:00:00"` (end of day); `strptime("%H:%M:%S")` raised, the
+  entry was skipped with a warning every poll (Dec 24/25/31).
+- (Also possible in FPP, not in this user's schedule: symbolic `"SunSet"`
+  times + offsets, holiday names for dates, repeats, odd/even days.)
+
+My first diagnosis here was sunrise/sunset and holiday dates - wrong for this
+schedule, right about the class of bug: any hand-rolled reading of schedule.json
+will miss something FPP's UI can produce.
+
+Fix: stop interpreting the schedule at all. `gc.schedule_occurrences()` asks FPP
+for its own resolved occurrences - `GET /api/fppd/schedule/range?start=&end=`
+(epoch seconds, FPP 10.0+; response `{"schedule": {"items": [{"playlist",
+"startTime", "endTime", "enabled", "overridden", ...}]}}`) - for yesterday
+through +8 days, skipping commands, disabled, and `overridden` occurrences,
+cached 10 s. Armed-by-schedule, the website's scheduled window, and the next-show
+report all read that one list; the day-code / strptime logic
+(`_day_code_matches`, `_matching_window`, `_next_occurrence`, ...) is deleted, and
+the earlier "day codes 0-15" notes below are history. Unreachable FPP or an
+unexpected shape raises, so "couldn't read" stays distinct from "nothing
+scheduled". The poll log line now includes `next='<playlist>' @ MM-DD HH:MM`
+so a scheduled show is visible in the log.
+
 ## callbacks.py must not block fppd: event queue (2026-10-18)
 
 fppd runs a script plugin's callback synchronously and starts a song's

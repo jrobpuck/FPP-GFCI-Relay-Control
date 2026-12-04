@@ -13,22 +13,54 @@ import relay_daemon
 
 log = logging.getLogger("t")
 now = datetime.datetime.now()
-hhmm = lambda dt: dt.strftime("%H:%M:%S")
+M = datetime.timedelta(minutes=1)
+paths = []
 
 
-def entry(name, start, end):
-    return {"day": 7, "enabled": 1, "startDate": "2020-01-01", "endDate": "2099-12-31",
-            "startTime": hhmm(start), "endTime": hhmm(end), "playlist": name}
+def occ(name, start, end, **kw):
+    """One item of FPP's GET /api/fppd/schedule/range response."""
+    item = {"playlist": name, "enabled": 1, "overridden": False,
+            "startTime": int(start.timestamp()), "endTime": int(end.timestamp())}
+    item.update(kw)
+    return item
 
+
+def schedule(*items):
+    """Stub FPP: the schedule is exactly these resolved occurrences."""
+    gc._occurrence_cache["ts"] = 0  # defeat the 10 s cache between cases
+    gc.fpp_get_json = lambda cfg, path: (paths.append(path) or {"schedule": {"entries": [], "items": list(items)}})
+
+
+idle = lambda cfg: {"current_playlist": {"playlist": ""}}
+gc.current_status = idle
+armed = lambda cfg: relay_daemon.compute_desired_armed(cfg, log)
+LEAD_LAG = {"arm_lead_seconds": 300, "disarm_lag_seconds": 300}
+
+# FPP's own expansion is what we read (sun times / holiday dates / repeats are FPP's job)
+schedule(occ("Show", now + 4 * M, now + 40 * M))
+assert armed(LEAD_LAG) is True and "/api/fppd/schedule/range?start=" in paths[-1]
+assert armed({}) is False                                    # no lead: not yet
+schedule(occ("Show", now - 40 * M, now - 4 * M))
+assert armed(LEAD_LAG) is True and armed({}) is False        # lag keeps it on after the end
+schedule(occ("Show", now + 30 * M, now + 40 * M))
+assert armed(LEAD_LAG) is False                              # outside the lead window
+schedule(occ("Show", now + 4 * M, now + 40 * M, overridden=True),
+         {"enabled": 1, "startTime": int(now.timestamp()) - 60, "endTime": int(now.timestamp()) + 60})  # + a command
+assert armed(LEAD_LAG) is False, "overridden occurrences and commands must not arm"
+
+# playlists we don't watch don't arm
+schedule(occ("Other", now - 5 * M, now + 5 * M))
+assert armed({"watched_playlists": ["Show"]}) is False and armed({}) is True
+
+# window reported to the website: this playlist's occurrence covering now, raw times
+schedule(occ("Show", now - 5 * M, now + 5 * M), occ("Later", now + 3 * 60 * M, now + 4 * 60 * M))
+start, end = gc.find_scheduled_window({}, "Show")
+assert start < now < end and gc.find_scheduled_window({}, "Later") is None
 
 # next show: soonest FUTURE start, ignoring the one already running
-gc.fpp_get_json = lambda cfg, path: [
-    entry("Running", now - datetime.timedelta(minutes=5), now + datetime.timedelta(hours=1)),
-    entry("Later", now + datetime.timedelta(hours=3), now + datetime.timedelta(hours=4)),
-]
 assert gc.find_next_scheduled_show({})[0] == "Later"
 
-# a failed /api/schedule fetch must NOT be reported as "nothing upcoming"
+# a failed schedule read is not "armed", not "nothing scheduled", and not "nothing upcoming"
 posted = []
 gc.report_next_show = lambda *a: posted.append(a)
 
@@ -37,9 +69,11 @@ def boom(cfg, path):
     raise OSError("down")
 
 
+gc._occurrence_cache["ts"] = 0
 gc.fpp_get_json = boom
 relay_daemon.report_upcoming_show({}, log)
 assert posted == [], "fetch failure cleared the website's upcoming show"
+assert armed({}) is False  # (player idle) - and no exception
 
 # callbacks.py: queue and exit - NO network I/O (fppd blocks on this process)
 gc.EVENTS_PATH = os.path.join(tempfile.mkdtemp(), "events.queue")

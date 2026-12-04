@@ -216,174 +216,78 @@ def playlist_matches(cfg, name):
     return name in watched
 
 
-# FPP schedule "day" codes (src/ScheduleEntry.h): 0=Sun..6=Sat, 7=Everyday,
-# 8=Weekdays, 9=Weekend, 10=Mon/Wed/Fri, 11=Tue/Thu, 12=Sun-Thu, 13=Fri/Sat,
-# 14=OddDay, 15=EvenDay.
-def _day_code_matches(day_code, py_weekday, day_of_year):
-    if day_code == 0:
-        return py_weekday == 6
-    if 1 <= day_code <= 6:
-        return py_weekday == day_code - 1
-    if day_code == 7:
-        return True
-    if day_code == 8:
-        return py_weekday <= 4
-    if day_code == 9:
-        return py_weekday >= 5
-    if day_code == 10:
-        return py_weekday in (0, 2, 4)
-    if day_code == 11:
-        return py_weekday in (1, 3)
-    if day_code == 12:
-        return py_weekday in (6, 0, 1, 2, 3)
-    if day_code == 13:
-        return py_weekday in (4, 5)
-    if day_code == 14:
-        return day_of_year % 2 == 1
-    if day_code == 15:
-        return day_of_year % 2 == 0
-    return False
+_occurrence_cache = {"ts": 0.0, "data": []}
 
 
-def _parse_date(s):
-    return datetime.datetime.strptime(s, "%Y-%m-%d").date()
+def schedule_occurrences(cfg, ttl=10):
+    """[(playlist, start_dt, end_dt)] - FPP's own expansion of the schedule
+    from yesterday through the next 8 days, via GET /api/fppd/schedule/range
+    (FPP 10.0+).
 
+    FPP resolves everything a schedule entry can contain: sunrise/sunset start
+    times with offsets, holiday date names ("Christmas"), odd/even/weekday
+    patterns, repeats, overnight spans, and it drops occurrences a
+    higher-priority entry overrides. This plugin used to parse /api/schedule's
+    raw startTime/startDate itself, which only understood plain clock times and
+    ISO dates - an entry using "SunSet" or a holiday name was silently never
+    "scheduled": the poll log never showed it and the relays only came on once
+    the playlist actually started.
 
-def _parse_time(s):
-    return datetime.datetime.strptime(s, "%H:%M:%S").time()
-
-
-def _matching_window(entry, now, lead_seconds, lag_seconds, logger=None):
-    """The (start_dt, end_dt) - the entry's actual configured times, NOT
-    expanded by lead/lag - for whichever occurrence of this /api/schedule
-    entry covers `now` once expanded by arm_lead_seconds/disarm_lag_seconds.
-    None if the entry doesn't cover `now` at all (even with lead/lag).
-
-    Works in full datetimes rather than time-of-day comparisons so a lead
-    time pulling the window into the previous day, an overnight show, and a
-    lag time pushing the window into the next day all fall out of the same
-    logic instead of needing separate special cases.
+    Raises when FPP is unreachable or the response has an unexpected shape, so
+    callers can tell "nothing scheduled" from "couldn't find out". Cached for
+    `ttl` seconds so one poll (arm decision, next-show report, website window)
+    costs one request.
+    ponytail: nine days of a playlist set to repeat every few minutes is a big
+    payload; narrow the window if anyone schedules that.
     """
-    try:
-        if not entry.get("enabled"):
-            return None
-        start_date = _parse_date(entry["startDate"])
-        end_date = _parse_date(entry["endDate"])
-        start_t = _parse_time(entry["startTime"])
-        end_t = _parse_time(entry["endTime"])
-        day_code = int(entry["day"])
-        lead = datetime.timedelta(seconds=max(lead_seconds, 0))
-        lag = datetime.timedelta(seconds=max(lag_seconds, 0))
-
-        # The entry's day-code can anchor its occurrence on "yesterday" (an
-        # overnight show, or a lead time pulling the window earlier) as well
-        # as "today" - check both.
-        for anchor in (now.date() - datetime.timedelta(days=1), now.date()):
-            if not (start_date <= anchor <= end_date):
-                continue
-            if not _day_code_matches(
-                day_code, anchor.weekday(), anchor.timetuple().tm_yday
-            ):
-                continue
-            start_dt = datetime.datetime.combine(anchor, start_t)
-            end_dt = datetime.datetime.combine(anchor, end_t)
-            if end_dt <= start_dt:
-                end_dt += datetime.timedelta(days=1)  # overnight show
-            if (start_dt - lead) <= now < (end_dt + lag):
-                return (start_dt, end_dt)
-        return None
-    except (KeyError, ValueError) as e:
-        if logger:
-            logger.warning("Skipping unparseable schedule entry %r: %s", entry, e)
-        return None
-
-
-def schedule_entry_active(entry, now, lead_seconds=0, lag_seconds=0, logger=None):
-    """Return True if this /api/schedule entry - expanded by arm_lead_seconds
-    before its start and disarm_lag_seconds after its end - covers `now`."""
-    return _matching_window(entry, now, lead_seconds, lag_seconds, logger) is not None
+    if time.time() - _occurrence_cache["ts"] < ttl:
+        return _occurrence_cache["data"]
+    now = int(time.time())
+    data = fpp_get_json(
+        cfg, "/api/fppd/schedule/range?start=%d&end=%d" % (now - 86400, now + 8 * 86400)
+    )
+    occurrences = [
+        (
+            it["playlist"],
+            datetime.datetime.fromtimestamp(it["startTime"]),
+            datetime.datetime.fromtimestamp(it["endTime"]),
+        )
+        for it in data["schedule"]["items"]
+        if it.get("playlist") and it.get("enabled") and not it.get("overridden")
+    ]
+    _occurrence_cache.update(ts=time.time(), data=occurrences)
+    return occurrences
 
 
 def find_scheduled_window(cfg, playlist_name, logger=None):
-    """The (start_dt, end_dt) of whichever /api/schedule entry for
-    `playlist_name` is active right now, using the entry's own configured
-    times (NOT expanded by arm_lead_seconds/disarm_lag_seconds - those only
-    change when relays energize, not the show's advertised time). None if
-    there's no currently-active Scheduler entry for this playlist (e.g. it
-    was started manually with nothing scheduled).
+    """The (start_dt, end_dt) of the scheduled occurrence of `playlist_name`
+    covering right now, using its own times (NOT expanded by arm_lead_seconds/
+    disarm_lag_seconds - those only change when relays energize, not the
+    show's advertised time). None if there isn't one (started manually, ...)
+    or FPP can't be read.
     """
     try:
-        schedule = fpp_get_json(cfg, "/api/schedule")
-    except (urllib.error.URLError, OSError, ValueError) as e:
+        occurrences = schedule_occurrences(cfg)
+    except (urllib.error.URLError, OSError, ValueError, KeyError) as e:
         if logger:
-            logger.warning("Could not fetch /api/schedule: %s", e)
+            logger.warning("Could not read the schedule: %s", e)
         return None
     now = datetime.datetime.now()
-    for entry in schedule:
-        if entry.get("playlist", "") != playlist_name:
-            continue
-        window = _matching_window(entry, now, 0, 0, logger)
-        if window:
-            return window
-    return None
-
-
-def _next_occurrence(entry, after, horizon_days=8):
-    """Earliest (start_dt, end_dt) for this /api/schedule entry that starts
-    strictly after `after`, scanning up to horizon_days ahead (8 covers
-    every day code including OddDay/EvenDay, which need 2 days to
-    guarantee a hit). None if disabled, unparseable, or nothing falls in
-    that window (e.g. its date range has already ended).
-    """
-    try:
-        if not entry.get("enabled"):
-            return None
-        start_date = _parse_date(entry["startDate"])
-        end_date = _parse_date(entry["endDate"])
-        start_t = _parse_time(entry["startTime"])
-        end_t = _parse_time(entry["endTime"])
-        day_code = int(entry["day"])
-    except (KeyError, ValueError):
-        return None
-
-    for offset in range(horizon_days + 1):
-        day = after.date() + datetime.timedelta(days=offset)
-        if not (start_date <= day <= end_date):
-            continue
-        if not _day_code_matches(day_code, day.weekday(), day.timetuple().tm_yday):
-            continue
-        start_dt = datetime.datetime.combine(day, start_t)
-        end_dt = datetime.datetime.combine(day, end_t)
-        if end_dt <= start_dt:
-            end_dt += datetime.timedelta(days=1)  # overnight show
-        if start_dt > after:
-            return (start_dt, end_dt)
+    for name, start, end in occurrences:
+        if name == playlist_name and start <= now < end:
+            return (start, end)
     return None
 
 
 def find_next_scheduled_show(cfg):
-    """(playlist_name, start_dt, end_dt) for the soonest upcoming
-    /api/schedule entry across every entry, or None if nothing is coming up
-    in the next 8 days. Deliberately not restricted to a single playlist,
-    unlike find_scheduled_window() - this is "what's coming up next"
-    regardless of what (if anything) is playing right now.
-
-    Lets an /api/schedule fetch failure raise instead of returning None:
-    "nothing upcoming" clears the website's upcoming show, and a blip in
-    the fetch must not look like that (it flip-flopped the site between
-    blank and the real show on every flaky poll).
+    """(playlist_name, start_dt, end_dt) for the soonest occurrence starting
+    after now, across every entry - or None if nothing is coming up in the
+    next 8 days. Raises like schedule_occurrences(): "nothing upcoming" clears
+    the website's upcoming show, so a failed read must not look like it.
     """
-    schedule = fpp_get_json(cfg, "/api/schedule")
     now = datetime.datetime.now()
-    best = None
-    for entry in schedule:
-        occurrence = _next_occurrence(entry, now)
-        if occurrence and (best is None or occurrence[0] < best[1][0]):
-            best = (entry.get("playlist", ""), occurrence)
-    if best is None:
-        return None
-    name, (start_dt, end_dt) = best
-    return (name, start_dt, end_dt)
+    upcoming = [o for o in schedule_occurrences(cfg) if o[1] > now]
+    return min(upcoming, key=lambda o: o[1]) if upcoming else None
 
 
 def write_state(state):

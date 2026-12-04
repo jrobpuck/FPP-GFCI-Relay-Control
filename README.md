@@ -18,7 +18,7 @@ based on.
 
 - **`relay_daemon.py`** - the primary mechanism. Runs as its own systemd
   service (`gfci-relay-daemon`), independent of fppd's lifecycle. Arms
-  around a show if *either* `GET /api/schedule` predicts one right now
+  around a show if *either* FPP's resolved schedule (`GET /api/fppd/schedule/range`) has one right now
   (expanded by `arm_lead_seconds`/`disarm_lag_seconds` - the only source
   that has a start time to be "before" or "after") *or* `GET
   /api/fppd/status` says FPP is actually playing a matching playlist
@@ -111,7 +111,7 @@ is really playing. See NOTES.md's "`armed` never went true" entry.
 
 ### Arm-lead/disarm-lag not firing?
 
-Only `/api/schedule` entries have a start time to apply lead/lag to - a
+Only scheduled occurrences have a start time to apply lead/lag to - a
 manually-started playlist/sequence has no "5 minutes before" to arm
 against. Test with a real FPP Scheduler entry (Status/Control ->
 Scheduler), not a manual play. `tail -f

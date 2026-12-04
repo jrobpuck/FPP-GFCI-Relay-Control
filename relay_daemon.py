@@ -51,7 +51,7 @@ def _handle_sigterm(signum, frame):
 
 
 def compute_desired_armed(cfg, logger):
-    """Armed if EITHER /api/schedule predicts a matching show right now
+    """Armed if EITHER FPP's schedule has a matching show right now
     (the only source that knows about arm_lead_seconds/disarm_lag_seconds,
     since only a Scheduler entry has a start time to be "before" or
     "after"), OR FPP is actually playing a matching playlist right now
@@ -65,20 +65,21 @@ def compute_desired_armed(cfg, logger):
     now = datetime.datetime.now()
     lead = cfg.get("arm_lead_seconds", 0)
     lag = cfg.get("disarm_lag_seconds", 0)
+    pad_before = datetime.timedelta(seconds=max(lead, 0))
+    pad_after = datetime.timedelta(seconds=max(lag, 0))
 
     schedule_reachable = True
     schedule_active = False
+    next_show = "none"
     try:
-        schedule = gc.fpp_get_json(cfg, "/api/schedule")
-        for entry in schedule:
-            playlist = entry.get("playlist", "")
-            if not gc.playlist_matches(cfg, playlist):
-                continue
-            if gc.schedule_entry_active(entry, now, lead, lag, logger):
-                schedule_active = True
-                break
+        shows = [o for o in gc.schedule_occurrences(cfg) if gc.playlist_matches(cfg, o[0])]
+        schedule_active = any(s - pad_before <= now < e + pad_after for _, s, e in shows)
+        upcoming = [o for o in shows if o[1] > now]
+        if upcoming:
+            name, start, _ = min(upcoming, key=lambda o: o[1])
+            next_show = "%r @ %s" % (name, start.strftime("%m-%d %H:%M"))
     except Exception as e:  # noqa: BLE001 - transient network/HTTP errors are routine here
-        logger.warning("Could not fetch /api/schedule: %s", e)
+        logger.warning("Could not read the schedule: %s", e)
         schedule_reachable = False
 
     player_reachable = True
@@ -92,9 +93,10 @@ def compute_desired_armed(cfg, logger):
         player_reachable = False
 
     logger.info(
-        "poll: schedule_active=%s currently_playing=%s (lead=%ss lag=%ss)",
+        "poll: schedule_active=%s currently_playing=%s next=%s (lead=%ss lag=%ss)",
         schedule_active if schedule_reachable else "unreachable",
         currently_playing if player_reachable else "unreachable",
+        next_show,
         lead,
         lag,
     )
